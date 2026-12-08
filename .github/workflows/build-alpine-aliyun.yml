@@ -1,0 +1,352 @@
+name: Build Alpine Aliyun UEFI Image (1G, No cloud-init)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 安装构建依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils cloud-guest-utils gdisk parted e2fsprogs dosfstools rsync curl
+
+      - name: 生成构建时间并下载最新 Alpine UEFI Cloud Image
+        id: download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSHED_AT: ${{ github.event.repository.pushed_at }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ] && [[ "${PUSHED_AT}" =~ ^[0-9]+$ ]]; then
+            BUILD_TIME="$(TZ='Asia/Shanghai' date -d "@${PUSHED_AT}" '+%Y%m%d-%H%M%S')"
+            BUILD_TIME_HUMAN="$(TZ='Asia/Shanghai' date -d "@${PUSHED_AT}" '+%Y-%m-%d %H:%M:%S (UTC+8)')"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSHED_AT}" ] && TZ='Asia/Shanghai' date -d "${PUSHED_AT}" '+%s' >/dev/null 2>&1; then
+            BUILD_TIME="$(TZ='Asia/Shanghai' date -d "${PUSHED_AT}" '+%Y%m%d-%H%M%S')"
+            BUILD_TIME_HUMAN="$(TZ='Asia/Shanghai' date -d "${PUSHED_AT}" '+%Y-%m-%d %H:%M:%S (UTC+8)')"
+          else
+            BUILD_TIME="$(TZ='Asia/Shanghai' date '+%Y%m%d-%H%M%S')"
+            BUILD_TIME_HUMAN="$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S (UTC+8)')"
+          fi
+          echo "构建/推送时间: ${BUILD_TIME_HUMAN} (Tag: ${BUILD_TIME})"
+
+          BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud"
+          INDEX_HTML="$(curl -fsSL "${BASE_URL}/")"
+          QCOW2_LIST="$(printf '%s\n' "${INDEX_HTML}" | grep -Eo 'href="[^"]+\.qcow2"' | sed -E 's/^href="(.*)"$/\1/' | sort -Vu)"
+
+          # Alpine 3.25+ 采用 limine 混合引导（同时支持 UEFI/BIOS），文件名去掉了 generic_ 和 uefi 前缀
+          FILE_NAME=""
+          for PATTERN in \
+            '^alpine-[0-9]+\.[0-9]+\.[0-9]+-x86_64-tiny-r[0-9]+\.qcow2$' \
+            '^alpine-[0-9]+\.[0-9]+\.[0-9]+-x86_64-cloudinit-r[0-9]+\.qcow2$' \
+            '^generic_alpine-[0-9]+\.[0-9]+\.[0-9]+-x86_64-uefi-tiny-r[0-9]+\.qcow2$' \
+            '^generic_alpine-[0-9]+\.[0-9]+\.[0-9]+-x86_64-uefi-cloudinit-r[0-9]+\.qcow2$'
+          do
+            MATCH="$(printf '%s\n' "${QCOW2_LIST}" | grep -E "${PATTERN}" | tail -n1 || true)"
+            if [ -n "${MATCH}" ]; then
+              FILE_NAME="${MATCH}"
+              break
+            fi
+          done
+
+          if [ -z "${FILE_NAME}" ]; then
+            echo "目录内可用 qcow2 列表："
+            printf '%s\n' "${QCOW2_LIST}"
+            echo "未找到可用的 Alpine UEFI qcow2 镜像"
+            exit 1
+          fi
+
+          ALPINE_VER="$(echo "${FILE_NAME}" | sed -E 's/^(generic_)?alpine-([0-9]+\.[0-9]+\.[0-9]+)-.*/\2/')"
+          echo "最新镜像: ${FILE_NAME} (Alpine ${ALPINE_VER})"
+
+          curl -fL --retry 3 -o alpine-base.qcow2 "${BASE_URL}/${FILE_NAME}"
+          qemu-img info alpine-base.qcow2
+
+          {
+            echo "file_name=${FILE_NAME}"
+            echo "alpine_ver=${ALPINE_VER}"
+            echo "build_time=${BUILD_TIME}"
+            echo "build_time_human=${BUILD_TIME_HUMAN}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 重建精简 UEFI 1G 分区、删除 cloud-init 并定制阿里云配置
+        id: customize
+        env:
+          ALPINE_VER: ${{ steps.download.outputs.alpine_ver }}
+          BUILD_TIME: ${{ steps.download.outputs.build_time }}
+          ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD || 'Abc123.' }}
+        run: |
+          set -euo pipefail
+
+          ROOT_HASH="$(printf '%s' "${ROOT_PASSWORD}" | openssl passwd -6 -stdin)"
+          OUT_FILE="alpine-${ALPINE_VER}-uefi-aliyun-1g-${BUILD_TIME}.qcow2"
+          ORIG_LOOP=""
+          LOOP_DEV=""
+
+          unmount_all() {
+            for mp in /mnt/orig-boot /mnt/orig-root /mnt/alpine/boot /mnt/alpine/dev /mnt/alpine/proc /mnt/alpine/sys /mnt/alpine; do
+              if mountpoint -q "$mp"; then
+                sudo umount "$mp"
+              fi
+            done
+            if [ -n "${ORIG_LOOP:-}" ]; then
+              sudo losetup -d "${ORIG_LOOP}"
+              ORIG_LOOP=""
+            fi
+            if [ -n "${LOOP_DEV:-}" ]; then
+              sudo losetup -d "${LOOP_DEV}"
+              LOOP_DEV=""
+            fi
+          }
+          trap 'unmount_all || true' EXIT
+
+          # 1. 挂载原始镜像，读取原始分区 UUID / PARTUUID / Label（保留原引导标识）
+          qemu-img convert -f qcow2 -O raw alpine-base.qcow2 alpine-orig.raw
+          ORIG_LOOP="$(sudo losetup --find --show --partscan alpine-orig.raw)"
+          sudo lsblk -f "${ORIG_LOOP}"
+
+          ORIG_BOOT_PART="${ORIG_LOOP}p1"
+          ORIG_ROOT_PART="$(lsblk -lnpo NAME,TYPE "${ORIG_LOOP}" | awk '$2=="part"{p=$1} END{print p}')"
+
+          DISK_GUID="$(sudo sgdisk -p "${ORIG_LOOP}" | awk '/Disk identifier \(GUID\):/{print $4}' || true)"
+          BOOT_UUID="$(sudo blkid -o value -s UUID "${ORIG_BOOT_PART}" || true)"
+          BOOT_PARTUUID="$(sudo blkid -o value -s PARTUUID "${ORIG_BOOT_PART}" || true)"
+          BOOT_LABEL="$(sudo blkid -o value -s LABEL "${ORIG_BOOT_PART}" || true)"
+          ROOT_UUID="$(sudo blkid -o value -s UUID "${ORIG_ROOT_PART}" || true)"
+          ROOT_PARTUUID="$(sudo blkid -o value -s PARTUUID "${ORIG_ROOT_PART}" || true)"
+          ROOT_LABEL="$(sudo blkid -o value -s LABEL "${ORIG_ROOT_PART}" || true)"
+
+          echo "ORIG DISK_GUID=${DISK_GUID}"
+          echo "ORIG BOOT: part=${ORIG_BOOT_PART} UUID=${BOOT_UUID} PARTUUID=${BOOT_PARTUUID} LABEL=${BOOT_LABEL}"
+          echo "ORIG ROOT: part=${ORIG_ROOT_PART} UUID=${ROOT_UUID} PARTUUID=${ROOT_PARTUUID} LABEL=${ROOT_LABEL}"
+
+          # 2. 新建紧凑 1G 纯 UEFI GPT 磁盘：p1=40M EFI(/boot)，p2=剩余约982M 4K块 ext4(/)
+          truncate -s 1G alpine.raw
+          sudo sgdisk --zap-all alpine.raw
+          if [ -n "${DISK_GUID}" ]; then
+            sudo sgdisk -U "${DISK_GUID}" alpine.raw
+          fi
+          sudo sgdisk -n 1:2048:+40M -t 1:ef00 -c 1:"EFI" alpine.raw
+          if [ -n "${BOOT_PARTUUID}" ]; then
+            sudo sgdisk -u "1:${BOOT_PARTUUID}" alpine.raw
+          fi
+          sudo sgdisk -n 2:0:0 -t 2:8300 -c 2:"ROOT" alpine.raw
+          if [ -n "${ROOT_PARTUUID}" ]; then
+            sudo sgdisk -u "2:${ROOT_PARTUUID}" alpine.raw
+          fi
+
+          LOOP_DEV="$(sudo losetup --find --show --partscan alpine.raw)"
+          sudo partprobe "${LOOP_DEV}"
+          sudo udevadm settle
+
+          # 格式化 p1 (FAT32, 40M) 与 p2 (ext4, 4K块, 0%保留, 8M日志, 精简inode)
+          VFAT_ARGS=(-F 32 -s 1)
+          if [ -n "${BOOT_UUID}" ]; then
+            VFAT_ARGS+=(-i "${BOOT_UUID//-/}")
+          fi
+          if [ -n "${BOOT_LABEL}" ]; then
+            VFAT_ARGS+=(-n "${BOOT_LABEL}")
+          fi
+          sudo mkfs.vfat "${VFAT_ARGS[@]}" "${LOOP_DEV}p1"
+
+          EXT4_ARGS=(-b 4096 -m 0 -J size=8 -i 16384)
+          if [ -n "${ROOT_UUID}" ]; then
+            EXT4_ARGS+=(-U "${ROOT_UUID}")
+          fi
+          if [ -n "${ROOT_LABEL}" ]; then
+            EXT4_ARGS+=(-L "${ROOT_LABEL}")
+          fi
+          sudo mkfs.ext4 -F "${EXT4_ARGS[@]}" "${LOOP_DEV}p2"
+
+          # 3. 迁移 /boot 与 / 文件到新磁盘
+          sudo mkdir -p /mnt/orig-boot /mnt/orig-root /mnt/alpine
+          sudo mount -o ro "${ORIG_BOOT_PART}" /mnt/orig-boot
+          sudo mount -o ro "${ORIG_ROOT_PART}" /mnt/orig-root
+          sudo mount "${LOOP_DEV}p2" /mnt/alpine
+
+          sudo rsync -aHAX /mnt/orig-root/ /mnt/alpine/
+          sudo mkdir -p /mnt/alpine/boot
+          sudo mount "${LOOP_DEV}p1" /mnt/alpine/boot
+          sudo rsync -rt --no-owner --no-group --no-perms /mnt/orig-boot/ /mnt/alpine/boot/
+
+          # 卸载并释放原始临时镜像
+          sudo umount /mnt/orig-boot /mnt/orig-root
+          sudo losetup -d "${ORIG_LOOP}"
+          ORIG_LOOP=""
+          rm -f alpine-orig.raw
+
+          # 打印 fstab 与引导配置便于核查
+          echo '--- /etc/fstab ---'
+          sudo cat /mnt/alpine/etc/fstab
+          echo '--- /boot 文件列表 ---'
+          sudo find /mnt/alpine/boot -maxdepth 4
+          echo '--- 引导配置内容 ---'
+          sudo find /mnt/alpine/boot -maxdepth 4 \( -name '*.conf' -o -name '*.cfg' \) -exec head -n 100 {} + || true
+
+          test -f /mnt/alpine/etc/alpine-release
+
+          sudo mount --bind /dev /mnt/alpine/dev
+          sudo mount --bind /proc /mnt/alpine/proc
+          sudo mount --bind /sys /mnt/alpine/sys
+
+          RESOLV_BAK=""
+          if [ -L /mnt/alpine/etc/resolv.conf ] || [ -f /mnt/alpine/etc/resolv.conf ]; then
+            sudo mv /mnt/alpine/etc/resolv.conf /mnt/alpine/etc/resolv.conf.bak
+            RESOLV_BAK="yes"
+          fi
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee /mnt/alpine/etc/resolv.conf >/dev/null
+
+          sudo env ROOT_HASH="${ROOT_HASH}" chroot /mnt/alpine /bin/sh -eu <<'CHROOT_EOF'
+          # 启用 community 仓库
+          sed -Ei 's|^#(https?://.*/community)|\1|' /etc/apk/repositories
+
+          # 安装必要软件并固定 openssh（防止删 cloud-init 时被连带卸载）
+          apk update
+          apk add --no-cache openssh sudo chrony e2fsprogs-extra cloud-utils-growpart tzdata
+
+          # 彻底删除 cloud-init 与 tiny-cloud
+          for svc in cloud-init-local cloud-init cloud-config cloud-final tiny-cloud tiny-cloud-early tiny-cloud-main tiny-cloud-final; do
+            rc-update del "$svc" default 2>/dev/null || true
+            rc-update del "$svc" boot 2>/dev/null || true
+          done
+
+          PKGS_TO_DEL="$(apk info | grep -E '^(cloud-init|tiny-cloud)' || true)"
+          if [ -n "${PKGS_TO_DEL}" ]; then
+            apk del ${PKGS_TO_DEL}
+          fi
+          rm -rf /etc/cloud /var/lib/cloud /var/log/cloud-init*.log
+
+          # 时区
+          cp /usr/share/zoneinfo/Asia/Hong_Kong /etc/localtime
+          echo "Asia/Hong_Kong" > /etc/timezone
+          apk del tzdata
+
+          # 配置主机名与 DHCP 网络（无 cloud-init 时由 OpenRC 自动联网）
+          echo "alpine" > /etc/hostname
+          cat > /etc/hosts <<'EOF'
+          127.0.0.1   localhost alpine
+          ::1         localhost ipv6-localhost ipv6-loopback
+          EOF
+
+          mkdir -p /etc/network
+          cat > /etc/network/interfaces <<'EOF'
+          auto lo
+          iface lo inet loopback
+
+          auto eth0
+          iface eth0 inet dhcp
+          EOF
+
+          # 设置 root 初始密码（SHA-512）
+          printf 'root:%s\n' "${ROOT_HASH}" | chpasswd -e
+
+          # 开启 root 密码登录
+          sed -Ei 's/^#?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          sed -Ei 's/^#?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          grep -Eq '^PermitRootLogin ' /etc/ssh/sshd_config || echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config
+          grep -Eq '^PasswordAuthentication ' /etc/ssh/sshd_config || echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config
+          grep -Eq '^UseDNS ' /etc/ssh/sshd_config || echo 'UseDNS no' >> /etc/ssh/sshd_config
+
+          mkdir -p /etc/ssh/sshd_config.d
+          rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf
+          cat > /etc/ssh/sshd_config.d/00-aliyun-ssh.conf <<'EOF'
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          KbdInteractiveAuthentication yes
+          UseDNS no
+          EOF
+
+          # 清理旧 SSH 主机密钥（首次开机由 sshd 自动生成）
+          rm -f /etc/ssh/ssh_host_*_key*
+
+          # 阿里云 NTP
+          cat > /etc/chrony/chrony.conf <<'EOF'
+          pool ntp.aliyun.com iburst
+          driftfile /var/lib/chrony/drift
+          rtcsync
+          makestep 1.0 3
+          logdir /var/log/chrony
+          EOF
+
+          # 启用开机服务
+          rc-update add hostname boot || true
+          rc-update add networking boot || true
+          rc-update add sshd default || true
+          rc-update add chronyd default || true
+
+          # 切换阿里云 APK 镜像源（兼容 dl-cdn.alpinelinux.org/alpine 与 3.25+ 的 cdn.alpinelinux.org）
+          cp -f /etc/apk/repositories /etc/apk/repositories.bak
+          sed -Ei 's#https?://(dl-cdn\.alpinelinux\.org/alpine|cdn\.alpinelinux\.org)#https://mirrors.aliyun.com/alpine#g' /etc/apk/repositories
+          echo '--- /etc/apk/repositories ---'
+          cat /etc/apk/repositories
+          grep -q 'mirrors.aliyun.com/alpine' /etc/apk/repositories
+
+          # 清理缓存与日志
+          apk cache clean || true
+          rm -rf /var/cache/apk/* /var/log/*.log
+          : > /etc/machine-id
+          CHROOT_EOF
+
+          # 恢复 resolv.conf 并回收空块
+          sudo rm -f /mnt/alpine/etc/resolv.conf
+          if [ "${RESOLV_BAK}" = "yes" ]; then
+            sudo mv /mnt/alpine/etc/resolv.conf.bak /mnt/alpine/etc/resolv.conf
+          fi
+
+          echo '--- 最终磁盘空间统计 ---'
+          df -h /mnt/alpine /mnt/alpine/boot
+          sudo sgdisk -p "${LOOP_DEV}"
+
+          sudo fstrim -v /mnt/alpine || true
+          sync
+          unmount_all
+
+          # 4. 压回紧凑 qcow2
+          qemu-img convert -f raw -O qcow2 -c alpine.raw "${OUT_FILE}"
+          qemu-img info "${OUT_FILE}"
+          ls -lh "${OUT_FILE}"
+
+          echo "out_file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: 自动发布到 GitHub Release（按推送时间区分）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FILE_NAME: ${{ steps.download.outputs.file_name }}
+          ALPINE_VER: ${{ steps.download.outputs.alpine_ver }}
+          OUT_FILE: ${{ steps.customize.outputs.out_file }}
+          BUILD_TIME: ${{ steps.download.outputs.build_time }}
+          BUILD_TIME_HUMAN: ${{ steps.download.outputs.build_time_human }}
+        run: |
+          set -euo pipefail
+          RELEASE_ID="${BUILD_TIME}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          COMMIT_MSG="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.message' || true)"
+          if [ -z "${COMMIT_MSG}" ]; then
+            COMMIT_MSG="(无提交日志)"
+          fi
+
+          {
+            printf '推送时间：%s\n' "${BUILD_TIME_HUMAN}"
+            printf '提交记录：`%s`\n' "${SHORT_SHA}"
+            printf '基础镜像：`%s`\n' "${FILE_NAME}"
+            printf '配置：纯 UEFI（40M EFI + 约 982M 4K块 ext4 根分区，0%% 保留空间）/ 1G 虚拟盘 / 无cloud-init / 阿里云 APK 与 NTP 源 / 已开启 root 密码登录。\n\n'
+            printf '### Commit 日志\n'
+            printf '%s\n' "${COMMIT_MSG}"
+          } > release-notes.md
+
+          gh release create "${RELEASE_ID}" "${OUT_FILE}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Alpine ${ALPINE_VER} Aliyun UEFI (1G) - ${BUILD_TIME}" \
+            --notes-file release-notes.md \
+            --latest
